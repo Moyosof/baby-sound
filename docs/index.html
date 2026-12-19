@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fdf6ee">
+<title>Baby Sound</title>
+<style>
+  :root { --bg:#fdf6ee; --ink:#2b2420; --muted:#7a6e66; --accent:#e0735a; --accent-2:#f3c9b8; --card:#fff; --line:#eadfd4; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background:var(--bg); color:var(--ink); min-height:100dvh; display:flex; justify-content:center; }
+  main { width:100%; max-width:440px; padding:28px 20px 40px; display:flex; flex-direction:column; gap:20px; }
+  h1 { font-size:28px; margin:0; letter-spacing:-0.02em; }
+  .sub { color:var(--muted); margin:4px 0 0; font-size:15px; line-height:1.45; }
+  .rec-wrap { display:flex; flex-direction:column; align-items:center; gap:14px; padding:28px 0 8px; }
+  #rec { width:168px; height:168px; border-radius:50%; border:none; background:var(--accent); color:#fff;
+         font-size:19px; font-weight:600; box-shadow:0 10px 30px rgba(224,115,90,.35); cursor:pointer; position:relative;
+         transition:transform .15s ease; -webkit-tap-highlight-color:transparent; }
+  #rec:active { transform:scale(.96); }
+  #rec:disabled { opacity:.6; }
+  #rec.listening::after { content:""; position:absolute; inset:-10px; border-radius:50%; border:3px solid var(--accent-2);
+         animation:pulse 1.2s ease-out infinite; }
+  @keyframes pulse { from { transform:scale(.9); opacity:1 } to { transform:scale(1.15); opacity:0 } }
+  #status { color:var(--muted); font-size:15px; min-height:1.4em; text-align:center; }
+  .upload { font-size:14px; color:var(--muted); text-align:center; }
+  .upload label { color:var(--accent); text-decoration:underline; cursor:pointer; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px; }
+  #result { display:none; }
+  .top { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0; }
+  .guess { font-size:30px; font-weight:700; margin:4px 0 2px; }
+  .tip { color:var(--muted); font-size:15px; margin:0 0 14px; line-height:1.45; }
+  .bar { display:grid; grid-template-columns:96px 1fr 42px; align-items:center; gap:10px; font-size:14px; margin:7px 0; }
+  .track { height:10px; background:#f4ece4; border-radius:6px; overflow:hidden; }
+  .fill { height:100%; background:var(--accent); border-radius:6px; transition:width .5s ease; }
+  .pct { text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .fb p { margin:0 0 10px; font-size:15px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; }
+  .chips button { border:1px solid var(--line); background:#fff; border-radius:999px; padding:8px 14px; font-size:14px; color:var(--ink); cursor:pointer; }
+  .chips button.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .note { font-size:13px; color:var(--muted); line-height:1.5; }
+  .note button { background:none; border:none; color:var(--accent); text-decoration:underline; padding:0; font-size:13px; cursor:pointer; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Baby Sound 👶</h1>
+    <p class="sub">Hold the phone near the baby while they cry. It listens for 7 seconds and gives its best guess.</p>
+  </header>
+
+  <div class="rec-wrap">
+    <button id="rec" disabled>Loading…</button>
+    <div id="status"></div>
+    <div class="upload">or <label for="file">pick a recording</label><input id="file" type="file" accept="audio/*" hidden></div>
+  </div>
+
+  <section id="result" class="card" aria-live="polite">
+    <p class="top">Best guess</p>
+    <p class="guess" id="guess"></p>
+    <p class="tip" id="tip"></p>
+    <div id="bars"></div>
+  </section>
+
+  <section id="feedback" class="card fb" style="display:none">
+    <p>What did it turn out to be?</p>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <p class="note">
+    This is a demo, not a medical tool. It was trained on a small public set of baby cries, so it is often wrong.
+    If the baby has a fever, won't stop crying, or the cry sounds unusual, check on them and call a doctor.
+    <span id="fbcount"></span>
+  </p>
+</main>
+
+<script src="features.js"></script>
+<script>
+const NAMES = { hungry:"Hungry", tired:"Tired", belly_pain:"Belly pain", burping:"Needs to burp", discomfort:"Uncomfortable" };
+const TIPS = {
+  hungry: "Try a feed. Look for rooting, hand-to-mouth or lip smacking.",
+  tired: "Try dimming the lights, swaddling and gentle rocking.",
+  belly_pain: "Try bicycling the legs or a gentle tummy rub. If it keeps going, check with a doctor.",
+  burping: "Hold upright against your shoulder and pat the back.",
+  discomfort: "Check the nappy, clothes, and whether they're too hot or cold."
+};
+const SECONDS = 7;
+let model, lastFeatures = null, lastGuess = null;
+const $ = (id) => document.getElementById(id);
+const rec = $("rec"), status = $("status");
+
+const store = {
+  get() { try { return JSON.parse(localStorage.getItem("babysound-feedback") || "[]"); } catch { return []; } },
+  set(v) { try { localStorage.setItem("babysound-feedback", JSON.stringify(v)); } catch {} }
+};
+
+function refreshCount() {
+  const n = store.get().length;
+  $("fbcount").innerHTML = n ? ` ${n} answer${n>1?"s":""} saved on this phone. <button id="exp">Download them</button>` : "";
+  const b = $("exp");
+  if (b) b.onclick = () => {
+    const blob = new Blob([JSON.stringify(store.get())], { type: "application/json" });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: "baby-sound-feedback.json" });
+    a.click();
+  };
+}
+
+fetch("model.json").then(r => r.json()).then(m => {
+  model = m; rec.disabled = false; rec.textContent = "Tap to listen"; refreshCount();
+}).catch(() => { status.textContent = "Couldn't load the model. Refresh the page."; });
+
+async function toMono8k(arrayBuf) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const decoded = await ctx.decodeAudioData(arrayBuf);
+  ctx.close && ctx.close();
+  const len = Math.max(1, Math.ceil(decoded.duration * CryFeatures.SR));
+  const off = new OfflineAudioContext(1, len, CryFeatures.SR);
+  const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
+  const out = await off.startRendering();
+  return out.getChannelData(0);
+}
+
+function show(samples) {
+  let peak = 0; for (const v of samples) peak = Math.max(peak, Math.abs(v));
+  if (peak < 0.01) { status.textContent = "That was very quiet. Move the phone closer and try again."; return; }
+  const feats = CryFeatures.extract(samples);
+  const ranked = CryFeatures.predict(model, feats);
+  lastFeatures = feats; lastGuess = ranked[0].label;
+  $("guess").textContent = NAMES[ranked[0].label];
+  $("tip").textContent = TIPS[ranked[0].label];
+  $("bars").innerHTML = ranked.map(r => `
+    <div class="bar"><span>${NAMES[r.label]}</span>
+      <div class="track"><div class="fill" style="width:0%" data-w="${(r.p*100).toFixed(0)}"></div></div>
+      <span class="pct">${(r.p*100).toFixed(0)}%</span></div>`).join("");
+  $("result").style.display = "block";
+  requestAnimationFrame(() => document.querySelectorAll(".fill").forEach(f => f.style.width = f.dataset.w + "%"));
+  $("chips").innerHTML = Object.keys(NAMES).map(k => `<button data-k="${k}">${NAMES[k]}</button>`).join("");
+  $("feedback").style.display = "block";
+  status.textContent = "";
+  $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+$("chips").addEventListener("click", (e) => {
+  const k = e.target.dataset && e.target.dataset.k; if (!k || !lastFeatures) return;
+  document.querySelectorAll("#chips button").forEach(b => b.classList.toggle("on", b === e.target));
+  const all = store.get(); all.push({ at: new Date().toISOString(), guess: lastGuess, actual: k, features: lastFeatures });
+  store.set(all); lastFeatures = null; refreshCount();
+});
+
+rec.addEventListener("click", async () => {
+  if (!navigator.mediaDevices || !window.MediaRecorder) { status.textContent = "This browser can't record. Try Chrome or Safari."; return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } }); }
+  catch { status.textContent = "Microphone permission is needed. Allow it and tap again."; return; }
+  const chunks = []; const mr = new MediaRecorder(stream);
+  mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  mr.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    rec.classList.remove("listening"); rec.textContent = "Thinking…";
+    try { show(await toMono8k(await new Blob(chunks, { type: mr.mimeType }).arrayBuffer())); }
+    catch { status.textContent = "Couldn't read that recording. Try again."; }
+    rec.disabled = false; rec.textContent = "Tap to listen again";
+  };
+  rec.disabled = true; rec.classList.add("listening"); mr.start();
+  for (let s = SECONDS; s > 0; s--) { rec.textContent = `Listening… ${s}`; await new Promise(r => setTimeout(r, 1000)); }
+  mr.stop();
+});
+
+$("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  status.textContent = "Reading…";
+  try { show(await toMono8k(await f.arrayBuffer())); } catch { status.textContent = "Couldn't read that file."; }
+  e.target.value = "";
+});
+</script>
+</body>
+</html>
