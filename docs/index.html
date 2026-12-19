@@ -87,7 +87,7 @@
   </p>
 </main>
 
-<script src="features.js"></script>
+<script src="features.js?v=2"></script>
 <script>
 const NAMES = { hungry:"Hungry", tired:"Tired", belly_pain:"Belly pain", burping:"Needs to burp", discomfort:"Uncomfortable" };
 const TIPS = {
@@ -126,7 +126,7 @@ function refreshCount() {
   };
 }
 
-fetch("model.json").then(r => r.json()).then(m => {
+fetch("model.json?v=2").then(r => r.json()).then(m => {
   model = m; rec.disabled = false; rec.textContent = "Tap to listen"; refreshCount();
 }).catch(() => { status.textContent = "Couldn't load the model. Refresh the page."; });
 
