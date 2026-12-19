@@ -95,7 +95,42 @@
     return model.labels.map((label, i) => ({ label, p: ex[i] / tot })).sort((a, b) => b.p - a.p);
   }
 
-  const api = { SR, extract, predict };
+  // Median fundamental frequency (Hz) of the loud, voiced frames, via normalised autocorrelation.
+  // Baby cries sit roughly 300-600 Hz; adult speech roughly 85-255 Hz (detects 70-900 Hz). Returns {f0, voiced}.
+  function estimatePitch(input) {
+    const N = 512, H = 256, minLag = Math.floor(SR / 900), maxLag = Math.floor(SR / 70);
+    const x = Float64Array.from(input);
+    let peak = 0;
+    for (const v of x) peak = Math.max(peak, Math.abs(v));
+    if (peak === 0) return { f0: 0, voiced: 0 };
+    const energies = [], starts = [];
+    for (let s = 0; s + N <= x.length; s += H) {
+      let e = 0;
+      for (let n = 0; n < N; n++) e += x[s + n] * x[s + n];
+      energies.push(e / N); starts.push(s);
+    }
+    const maxE = Math.max(...energies, 0);
+    const f0s = [];
+    for (let i = 0; i < starts.length; i++) {
+      if (energies[i] < 0.05 * maxE) continue;
+      const s = starts[i];
+      let e0 = 0;
+      for (let n = 0; n < N; n++) e0 += x[s + n] * x[s + n];
+      let best = 0, bestLag = 0;
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        let r = 0, e1 = 0;
+        for (let n = 0; n < N - lag; n++) { r += x[s + n] * x[s + n + lag]; e1 += x[s + n + lag] * x[s + n + lag]; }
+        const c = r / Math.sqrt(e0 * e1 + 1e-12);
+        if (c > best) { best = c; bestLag = lag; }
+      }
+      if (best > 0.6) f0s.push(SR / bestLag);
+    }
+    if (!f0s.length) return { f0: 0, voiced: 0 };
+    f0s.sort((a, b) => a - b);
+    return { f0: f0s[Math.floor(f0s.length / 2)], voiced: f0s.length };
+  }
+
+  const api = { SR, extract, predict, estimatePitch };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CryFeatures = api;
 })(typeof self !== "undefined" ? self : this);

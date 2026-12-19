@@ -11,7 +11,9 @@ Runs fully in the browser. No server, no audio leaves the phone.
 
 1. The page records 7 s from the mic (`MediaRecorder`), decodes it and resamples to 8 kHz mono (`OfflineAudioContext`).
 2. `docs/features.js` turns the audio into 90 numbers: mean/std of 32 log-mel bands and 13 MFCCs.
-3. A logistic-regression model (`docs/model.json`, ~3 KB) scores the 5 classes.
+3. A pitch check rejects voices below 220 Hz (adults); baby cries sit around 300–600 Hz.
+4. A logistic-regression model (`docs/model.json`, ~3 KB) scores the 5 classes.
+5. The guess is shown and spoken in first person ("I'm hungry! Please feed me.") with the browser's text-to-speech.
 
 Training uses the public [donateacry corpus](https://github.com/gveres/donateacry-corpus) (457 clips).
 

@@ -30,6 +30,11 @@
   .top { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0; }
   .guess { font-size:30px; font-weight:700; margin:4px 0 2px; }
   .tip { color:var(--muted); font-size:15px; margin:0 0 14px; line-height:1.45; }
+  .say { font-size:20px; line-height:1.4; margin:10px 0 6px; padding:14px 16px; background:#fff4ee; border-radius:16px 16px 16px 4px; }
+  .speak { border:none; background:var(--ink); color:#fff; border-radius:999px; padding:9px 16px; font-size:14px; cursor:pointer; margin:0 0 14px; }
+  .notbaby { background:#fff8e6; border:1px solid #f0dca6; }
+  .notbaby p { margin:0 0 10px; font-size:15px; line-height:1.45; }
+  .notbaby button { background:none; border:none; color:var(--accent); text-decoration:underline; padding:0; font-size:14px; cursor:pointer; }
   .bar { display:grid; grid-template-columns:96px 1fr 42px; align-items:center; gap:10px; font-size:14px; margin:7px 0; }
   .track { height:10px; background:#f4ece4; border-radius:6px; overflow:hidden; }
   .fill { height:100%; background:var(--accent); border-radius:6px; transition:width .5s ease; }
@@ -55,7 +60,15 @@
     <div class="upload">or <label for="file">pick a recording</label><input id="file" type="file" accept="audio/*" hidden></div>
   </div>
 
+  <section id="notbaby" class="card notbaby" style="display:none" aria-live="polite">
+    <p>🤔 That doesn't sound like a baby crying. The voice is too deep (about <span id="hz"></span> Hz; baby cries are usually 300–600 Hz).</p>
+    <button id="anyway">Show the guess anyway</button>
+  </section>
+
   <section id="result" class="card" aria-live="polite">
+    <p class="top">Baby says</p>
+    <p class="say" id="say"></p>
+    <button class="speak" id="speak">🔊 Say it out loud</button>
     <p class="top">Best guess</p>
     <p class="guess" id="guess"></p>
     <p class="tip" id="tip"></p>
@@ -84,6 +97,14 @@ const TIPS = {
   burping: "Hold upright against your shoulder and pat the back.",
   discomfort: "Check the nappy, clothes, and whether they're too hot or cold."
 };
+const SAYS = {
+  hungry: "I'm hungry! Please feed me.",
+  tired: "I'm so sleepy. Please help me sleep.",
+  belly_pain: "My tummy hurts!",
+  burping: "There's air in my tummy. Please burp me!",
+  discomfort: "Something's bothering me. Check my nappy, my clothes, or if I'm too hot or too cold."
+};
+const MIN_BABY_HZ = 220; // ~4% of real cries in the dataset fall below this; most adult voices do
 const SECONDS = 7;
 let model, lastFeatures = null, lastGuess = null;
 const $ = (id) => document.getElementById(id);
@@ -120,12 +141,40 @@ async function toMono8k(arrayBuf) {
   return out.getChannelData(0);
 }
 
+function speak(text) {
+  if (!("speechSynthesis" in window)) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.pitch = 1.8; u.rate = 0.95;
+    speechSynthesis.speak(u);
+  } catch {}
+}
+$("speak").addEventListener("click", () => speak($("say").textContent));
+
+let pending = null;
+$("anyway").addEventListener("click", () => { $("notbaby").style.display = "none"; if (pending) classify(pending); });
+
 function show(samples) {
   let peak = 0; for (const v of samples) peak = Math.max(peak, Math.abs(v));
   if (peak < 0.01) { status.textContent = "That was very quiet. Move the phone closer and try again."; return; }
+  const { f0 } = CryFeatures.estimatePitch(samples);
+  $("result").style.display = "none"; $("feedback").style.display = "none";
+  if (f0 > 0 && f0 < MIN_BABY_HZ) {
+    pending = samples; $("hz").textContent = Math.round(f0);
+    $("notbaby").style.display = "block"; status.textContent = "";
+    $("notbaby").scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  $("notbaby").style.display = "none";
+  classify(samples);
+}
+
+function classify(samples) {
   const feats = CryFeatures.extract(samples);
   const ranked = CryFeatures.predict(model, feats);
   lastFeatures = feats; lastGuess = ranked[0].label;
+  $("say").textContent = SAYS[ranked[0].label];
   $("guess").textContent = NAMES[ranked[0].label];
   $("tip").textContent = TIPS[ranked[0].label];
   $("bars").innerHTML = ranked.map(r => `
@@ -138,6 +187,7 @@ function show(samples) {
   $("feedback").style.display = "block";
   status.textContent = "";
   $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+  speak(SAYS[ranked[0].label]);
 }
 
 $("chips").addEventListener("click", (e) => {
