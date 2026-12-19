@@ -61,8 +61,9 @@
   </div>
 
   <section id="notbaby" class="card notbaby" style="display:none" aria-live="polite">
-    <p>🤔 That doesn't sound like a baby crying. The voice is too deep (about <span id="hz"></span> Hz; baby cries are usually 300–600 Hz).</p>
-    <button id="anyway">Show the guess anyway</button>
+    <p id="notbaby-msg"></p>
+    <button class="speak" id="notbaby-speak" style="display:none">🔊 Say it out loud</button>
+    <div><button id="anyway">It was a cry, show the guess anyway</button></div>
   </section>
 
   <section id="result" class="card" aria-live="polite">
@@ -87,7 +88,8 @@
   </p>
 </main>
 
-<script src="features.js?v=2"></script>
+<script src="features.js?v=3"></script>
+<script src="detector.js?v=3"></script>
 <script>
 const NAMES = { hungry:"Hungry", tired:"Tired", belly_pain:"Belly pain", burping:"Needs to burp", discomfort:"Uncomfortable" };
 const TIPS = {
@@ -104,7 +106,14 @@ const SAYS = {
   burping: "There's air in my tummy. Please burp me!",
   discomfort: "Something's bothering me. Check my nappy, my clothes, or if I'm too hot or too cold."
 };
-const MIN_BABY_HZ = 220; // ~4% of real cries in the dataset fall below this; most adult voices do
+const MIN_BABY_HZ = 220; // fallback only, if the sound detector can't load
+const NOT_CRY = {
+  speech: { msg: "🗣️ That sounds like someone <b>talking</b>, not a baby crying. I only translate cries, so try again while the baby cries, and keep the room quiet." },
+  babble: { msg: "👶 That sounds like <b>babbling</b>, not crying. Babies babble to practise talking. It's happy chatter, so there are no words to translate yet.",
+            say: "Ba ba ba! I'm just practising my talking." },
+  other:  { msg: "🤔 I couldn't hear a baby crying in that. Hold the phone closer to the baby and try again." },
+  lowpitch: { msg: "🤔 That doesn't sound like a baby crying. The voice is too deep for a baby." }
+};
 const SECONDS = 7;
 let model, lastFeatures = null, lastGuess = null;
 const $ = (id) => document.getElementById(id);
@@ -126,20 +135,29 @@ function refreshCount() {
   };
 }
 
-fetch("model.json?v=2").then(r => r.json()).then(m => {
+fetch("model.json?v=3").then(r => r.json()).then(m => {
   model = m; rec.disabled = false; rec.textContent = "Tap to listen"; refreshCount();
 }).catch(() => { status.textContent = "Couldn't load the model. Refresh the page."; });
 
-async function toMono8k(arrayBuf) {
+// Start fetching the sound detector straight away; it's ~15 MB the first time, then cached.
+let detectorReady = false;
+SoundDetector.load().then(() => { detectorReady = true; }).catch(() => {});
+
+async function resample(decoded, rate) {
+  const len = Math.max(1, Math.ceil(decoded.duration * rate));
+  const off = new OfflineAudioContext(1, len, rate);
+  const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
+  return (await off.startRendering()).getChannelData(0);
+}
+
+async function decodeBoth(arrayBuf) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
   const decoded = await ctx.decodeAudioData(arrayBuf);
   ctx.close && ctx.close();
-  const len = Math.max(1, Math.ceil(decoded.duration * CryFeatures.SR));
-  const off = new OfflineAudioContext(1, len, CryFeatures.SR);
-  const src = off.createBufferSource(); src.buffer = decoded; src.connect(off.destination); src.start();
-  const out = await off.startRendering();
-  return out.getChannelData(0);
+  return { s8: await resample(decoded, CryFeatures.SR), s16: await resample(decoded, SoundDetector.SR) };
 }
+
+function withTimeout(p, ms) { return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]); }
 
 function speak(text) {
   if (!("speechSynthesis" in window)) return;
@@ -154,20 +172,34 @@ $("speak").addEventListener("click", () => speak($("say").textContent));
 
 let pending = null;
 $("anyway").addEventListener("click", () => { $("notbaby").style.display = "none"; if (pending) classify(pending); });
+$("notbaby-speak").addEventListener("click", () => speak(NOT_CRY.babble.say));
 
-function show(samples) {
-  let peak = 0; for (const v of samples) peak = Math.max(peak, Math.abs(v));
+function notACry(kind, samples) {
+  const info = NOT_CRY[kind] || NOT_CRY.other;
+  pending = samples;
+  $("notbaby-msg").innerHTML = info.msg;
+  $("notbaby-speak").style.display = info.say ? "inline-block" : "none";
+  $("notbaby").style.display = "block"; status.textContent = "";
+  $("notbaby").scrollIntoView({ behavior: "smooth", block: "start" });
+  if (info.say) speak(info.say);
+}
+
+async function show({ s8, s16 }) {
+  let peak = 0; for (const v of s8) peak = Math.max(peak, Math.abs(v));
   if (peak < 0.01) { status.textContent = "That was very quiet. Move the phone closer and try again."; return; }
-  const { f0 } = CryFeatures.estimatePitch(samples);
-  $("result").style.display = "none"; $("feedback").style.display = "none";
-  if (f0 > 0 && f0 < MIN_BABY_HZ) {
-    pending = samples; $("hz").textContent = Math.round(f0);
-    $("notbaby").style.display = "block"; status.textContent = "";
-    $("notbaby").scrollIntoView({ behavior: "smooth", block: "start" });
-    return;
+  $("result").style.display = "none"; $("feedback").style.display = "none"; $("notbaby").style.display = "none";
+
+  let kind = null;
+  try {
+    if (!detectorReady) status.textContent = "Getting the sound detector ready (first time only)…";
+    kind = (await withTimeout(SoundDetector.classify(s16), 30000)).kind;
+  } catch {
+    // Detector unavailable (offline, blocked): fall back to the simple pitch check.
+    const { f0 } = CryFeatures.estimatePitch(s8);
+    kind = f0 > 0 && f0 < MIN_BABY_HZ ? "lowpitch" : "cry";
   }
-  $("notbaby").style.display = "none";
-  classify(samples);
+  if (kind !== "cry") { notACry(kind, s8); return; }
+  classify(s8);
 }
 
 function classify(samples) {
@@ -207,7 +239,7 @@ rec.addEventListener("click", async () => {
   mr.onstop = async () => {
     stream.getTracks().forEach(t => t.stop());
     rec.classList.remove("listening"); rec.textContent = "Thinking…";
-    try { show(await toMono8k(await new Blob(chunks, { type: mr.mimeType }).arrayBuffer())); }
+    try { await show(await decodeBoth(await new Blob(chunks, { type: mr.mimeType }).arrayBuffer())); }
     catch { status.textContent = "Couldn't read that recording. Try again."; }
     rec.disabled = false; rec.textContent = "Tap to listen again";
   };
@@ -219,7 +251,7 @@ rec.addEventListener("click", async () => {
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0]; if (!f) return;
   status.textContent = "Reading…";
-  try { show(await toMono8k(await f.arrayBuffer())); } catch { status.textContent = "Couldn't read that file."; }
+  try { await show(await decodeBoth(await f.arrayBuffer())); } catch { status.textContent = "Couldn't read that file."; }
   e.target.value = "";
 });
 </script>
